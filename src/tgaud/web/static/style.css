@@ -278,6 +278,8 @@ ul.steps li { margin: 0.3rem 0; }
   .movers-grid { grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); align-items: start; }
 }
 .block { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 0.7rem 0.9rem; min-width: 0; }
+/* a span or window link jumps to its block (#subscribers, #movers): keep its heading and switches below the sticky .top */
+.block { scroll-margin-top: 4rem; }
 .block-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0.3rem 1rem; margin-bottom: 0.3rem; }
 .block-head h2 { margin: 0; }
 .switch { display: flex; gap: 0.25rem; }
@@ -356,4 +358,5 @@ details.daily summary { cursor: pointer; color: var(--accent); margin: 0.3rem 0;
   .ladder col.c-chg { width: 4.3rem; }
   .ladder col.c-pct { width: 4.3rem; }
   .ladder col.c-bar { width: 22%; }
+  .block { scroll-margin-top: 7.5rem; }  /* .top wraps to two rows */
 }
