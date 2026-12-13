@@ -232,6 +232,18 @@ def _time(text_: str | None, what: str) -> dt.datetime | None:
         raise HttpError(400, str(e)) from None
 
 
+def _date(text_: str | None, what: str) -> dt.date | None:
+    """A UTC day as YYYY-MM-DD (what <input type="date"> sends); None: absent or blank, the default."""
+    if text_ is None:
+        return None
+    try:
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text_):
+            raise ValueError
+        return dt.date.fromisoformat(text_)
+    except ValueError:
+        raise HttpError(400, f"{what} must be a date (YYYY-MM-DD)") from None
+
+
 def _choice(req: Request, field: str, choices: dict[str, Any], default: str) -> str:
     value = req.arg(field, default)
     if value not in choices:
@@ -383,6 +395,7 @@ class WebApp:
         at = _time(req.arg("as_of"), "as_of")
         window = _choice(req, "window", subscribers.WINDOWS, subscribers.DEFAULT_WINDOW)
         span = _choice(req, "span", subscribers.SPANS, subscribers.DEFAULT_SPAN)
+        from_day, to_day = _date(req.arg("from"), "from"), _date(req.arg("to"), "to")
         with self.db.read() as conn:
             chats = common.load_chats(conn)
             vals = sql.values(conn, **({"as_of": at.isoformat()} if at else {}))
@@ -397,6 +410,11 @@ class WebApp:
             counts = subscribers.read_counts(conn, vals["as_of_ts"], scope, window)
             banded = subscribers.colored(counts)
             chart_rows = subscribers.read_chart(conn, vals["as_of_ts"], scope, span, banded)
+            try:
+                rng = subscribers.day_range(from_day, to_day, *subscribers.read_bounds(conn, vals["as_of_ts"], scope))
+            except subscribers.RangeError as e:
+                raise HttpError(400, str(e)) from None
+            daily = subscribers.read_daily(conn, vals["as_of_ts"], scope, rng)
         residual: dict[int, int] = {}
         for d in drift:
             if d["residual"] is not None:
@@ -404,12 +422,13 @@ class WebApp:
         rows = [dict(r, residual_24h=residual.get(r["chat_id"])) for r in cov]
         rows.sort(key=lambda r: (r["reported"] is None, -(r["reported"] or 0), r["title"] or "", r["chat_id"]))
         others = sum(1 for c in counts if c.cur is not None) - len(banded)
-        keep = {k: req.arg(k) for k in ("window", "span", "as_of")}  # what the switch links carry over
+        keep = {k: req.arg(k) for k in ("window", "span", "as_of", "from", "to")}  # what the links and the form carry
         return self.render("overview.html", nav="/", title="Overview", as_of=as_of, since=since, rows=rows,
                            rollups={r[0]: (r[1], r[2]) for r in runs},
                            chart=subscribers.chart(chart_rows, banded, others, span), span=span,
                            spans=list(subscribers.SPANS), ladder=subscribers.ladder(counts, window),
-                           windows=list(subscribers.WINDOWS), keep=keep)
+                           windows=list(subscribers.WINDOWS), daily=daily, keep=keep,
+                           keep_range={k: keep[k] for k in ("from", "to")})
 
     # --------------------------------------------------------------------------------------------------
     # Overlap matrix and drill-down

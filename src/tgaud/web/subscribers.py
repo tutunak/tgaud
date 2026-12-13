@@ -1,5 +1,6 @@
-"""The overview's subscribers chart and its movers ladder (the "стакан"): Telegram's member count over time, stacked
-over the tracked chats, and the chats that grew or lost the most over a window.
+"""The overview's subscribers chart, its movers ladder (the "стакан") and its daily change: Telegram's member count over
+time, stacked over the tracked chats, the chats that grew or lost the most over a window, and the net change of all
+of them per day.
 
 Subscribers = tg.count_sample.reported (getChatMemberCount), the overview table's "Reported". Both blocks read
 tg.count_sample directly, finalized samples (net_events set) or not, as the table does; never the daily rollup,
@@ -12,6 +13,11 @@ whose reported_eod reads finalized samples only and lags the sampler. No sample 
     read_chart(conn, as_of, scope, span, colored)  the chart's daily sums per band (one query: a probe per chat and
                                              day, in the day's last half hour first, index count_sample_day_end)
     chart(rows, colored, others, span)       the SVG geometry, the legend and the hover titles
+    read_bounds(conn, as_of, scope)          the daily change's last day (of min(as_of, now)) and first (of the first
+                                             sample at or before as_of)
+    day_range(from, to, bounds)              the requested range (defaults, the from > to check) and its clamp
+    read_daily(conn, as_of, scope, range)    the daily change: per day the net of each chat's day-end changes and the
+                                             total (one query, the chart's day-end probe per chat and day)
 
 Every time cutoff is explicit UTC or a number of elapsed hours, so the session's TimeZone never moves one.
 The scale (100 chats x 365 days of 10-minute samples) is tests/tgaud/test_overview_scale.py.
@@ -55,12 +61,25 @@ WHERE c.chat_id = ANY (%(scope)s::bigint[])
 ORDER BY c.chat_id
 """
 
-# Day D of a chat = its latest sample before the next UTC midnight and at or before as_of (carried forward: the
-# probe has no lower bound). The days end at the UTC day of as_of, never after today's; each day returns one row
-# per band, NULL where no chat of the band has a sample yet. No row at all: no sample at or before as_of.
-# The probe looks in the day's last half hour first (the partial index count_sample_day_end, migration 013: the
-# sampler's 10-minute samples put the day's latest there), and through the primary key only when that half hour
-# has no sample at or before as_of; either way it is the latest sample before the next midnight.
+# The value of chat t.chat_id at the end of day d.day (v.reported): its latest sample before the next UTC midnight and
+# at or before as_of, carried forward (the probe has no lower bound). It looks in the day's last half hour first (the
+# partial index count_sample_day_end, migration 013: the sampler's 10-minute samples put the day's latest there), and
+# through the primary key only when that half hour has no sample at or before as_of; either way it is the latest
+# sample before the next midnight. The chart and the daily change share it.
+_DAY_END = """CROSS JOIN LATERAL (SELECT ((d.day + 1)::timestamp AT TIME ZONE 'UTC') AS day_end) m
+CROSS JOIN LATERAL (SELECT coalesce(
+    (SELECT x.reported FROM tg.count_sample x
+     WHERE x.chat_id = t.chat_id AND (x.sampled_at AT TIME ZONE 'UTC')::time >= '23:30'::time
+       AND x.sampled_at >= m.day_end - interval '30 minutes' AND x.sampled_at < m.day_end
+       AND x.sampled_at <= %(as_of)s::timestamptz
+     ORDER BY x.sampled_at DESC LIMIT 1),
+    (SELECT x.reported FROM tg.count_sample x
+     WHERE x.chat_id = t.chat_id AND x.sampled_at < m.day_end AND x.sampled_at <= %(as_of)s::timestamptz
+     ORDER BY x.sampled_at DESC LIMIT 1)) AS reported) v
+"""
+
+# The chart: each day returns one row per band, NULL where no chat of the band has a sample yet. The days end at the
+# UTC day of as_of, never after today's. No row at all: no sample at or before as_of.
 _CHART = """
 WITH e AS (
   SELECT least((%(as_of)s::timestamptz AT TIME ZONE 'UTC')::date, (now() AT TIME ZONE 'UTC')::date) AS last_day
@@ -76,18 +95,41 @@ WITH e AS (
 )
 SELECT d.day, CASE WHEN t.chat_id = ANY (%(colored)s::bigint[]) THEN t.chat_id END AS band, sum(v.reported) AS members
 FROM days d CROSS JOIN t
-CROSS JOIN LATERAL (SELECT ((d.day + 1)::timestamp AT TIME ZONE 'UTC') AS day_end) m
-CROSS JOIN LATERAL (SELECT coalesce(
-    (SELECT x.reported FROM tg.count_sample x
-     WHERE x.chat_id = t.chat_id AND (x.sampled_at AT TIME ZONE 'UTC')::time >= '23:30'::time
-       AND x.sampled_at >= m.day_end - interval '30 minutes' AND x.sampled_at < m.day_end
-       AND x.sampled_at <= %(as_of)s::timestamptz
-     ORDER BY x.sampled_at DESC LIMIT 1),
-    (SELECT x.reported FROM tg.count_sample x
-     WHERE x.chat_id = t.chat_id AND x.sampled_at < m.day_end AND x.sampled_at <= %(as_of)s::timestamptz
-     ORDER BY x.sampled_at DESC LIMIT 1)) AS reported) v
-GROUP BY d.day, band
+""" + _DAY_END + """GROUP BY d.day, band
 ORDER BY d.day, band
+"""
+
+# The daily change's bounds: the UTC day of min(as_of, now) and the day of the first sample of any tracked chat at
+# or before as_of (NULL: none). One forward probe on the primary key per chat.
+_BOUNDS = """
+SELECT (least(%(as_of)s::timestamptz, now()) AT TIME ZONE 'UTC')::date AS last_day,
+       (min(s.sampled_at) AT TIME ZONE 'UTC')::date AS first_day
+FROM unnest(%(scope)s::bigint[]) t(chat_id)
+LEFT JOIN LATERAL (SELECT x.sampled_at FROM tg.count_sample x
+                   WHERE x.chat_id = t.chat_id AND x.sampled_at <= %(as_of)s::timestamptz
+                   ORDER BY x.sampled_at LIMIT 1) s ON true
+"""
+
+# The daily change from start to end, newest first: per chat, its value at the end of each day minus its value at
+# the end of the day before (the day before start is read as the first day's baseline), summed over the chats that
+# have both; NULL changes (no value the day before: the chat's first sample) add nothing. members: the day's total,
+# as the chart's.
+_DAILY = """
+WITH t AS (
+  SELECT unnest(%(scope)s::bigint[]) AS chat_id
+), days AS (
+  SELECT %(start)s::date - 1 + k AS day FROM generate_series(0, %(end)s::date - %(start)s::date + 1) k
+), p AS MATERIALIZED (  -- one probe per chat and day: inlined, each use of v.reported below would probe again
+  SELECT d.day, t.chat_id, v.reported
+  FROM days d CROSS JOIN t
+""" + _DAY_END + """), c AS (
+  SELECT day, reported, reported - lag(reported) OVER (PARTITION BY chat_id ORDER BY day) AS change FROM p
+)
+SELECT day, coalesce(sum(change), 0) AS net, coalesce(sum(reported), 0) AS members
+FROM c
+WHERE day >= %(start)s::date
+GROUP BY day
+ORDER BY day DESC
 """
 
 
@@ -389,3 +431,105 @@ def chart(rows: Sequence[tuple[Any, ...]], bands: Sequence[Count], others: int, 
         lines += [f"{b.label}: {grouped(b.values[i])}" for b in out]
         hits.append(Hit(x0, x1 - x0, "\n".join(lines)))
     return Chart(span, days, totals, out, y_ticks, _x_ticks(days, xs), hits)
+
+
+# ------------------------------------------------------------------------------------------------------
+# The daily change
+# ------------------------------------------------------------------------------------------------------
+
+RANGE_DAYS = 30  # the default range: the last day and the 29 before it
+
+
+@dataclass(frozen=True)
+class DayRange:
+    """The requested range (from_day, to_day: as given or defaulted) and the effective one: clamped to the days that
+    have data, from first_day (None: no sample at or before as_of) to last_day. Empty when start > end."""
+
+    from_day: dt.date
+    to_day: dt.date
+    first_day: dt.date | None
+    last_day: dt.date
+
+    @property
+    def start(self) -> dt.date | None:
+        return None if self.first_day is None else max(self.from_day, self.first_day)
+
+    @property
+    def end(self) -> dt.date:
+        return min(self.to_day, self.last_day)
+
+    @property
+    def empty(self) -> bool:
+        return self.start is None or self.start > self.end
+
+    @property
+    def days(self) -> int:
+        return 0 if self.start is None or self.empty else (self.end - self.start).days + 1
+
+
+class RangeError(ValueError):
+    pass
+
+
+def read_bounds(conn: psycopg.Connection, as_of: str, scope: Sequence[int]) -> tuple[dt.date, dt.date | None]:
+    """(last_day, first_day)."""
+    last_day, first_day = conn.execute(_BOUNDS, {"as_of": as_of, "scope": list(scope)}).fetchone()
+    return last_day, first_day
+
+
+def day_range(from_day: dt.date | None, to_day: dt.date | None, last_day: dt.date,
+              first_day: dt.date | None) -> DayRange:
+    """None: the default (to: last_day; from: to - 29 days, not before date.min). from after to (as given or
+    defaulted, before the clamp) is a RangeError; a range outside the data is merely empty."""
+    to_day = to_day or last_day
+    if from_day is None:
+        back = RANGE_DAYS - 1
+        from_day = dt.date.min if to_day.toordinal() - back < 1 else to_day - dt.timedelta(days=back)
+    if from_day > to_day:
+        raise RangeError(f"from {from_day.isoformat()} is after to {to_day.isoformat()}")
+    return DayRange(from_day, to_day, first_day, last_day)
+
+
+@dataclass(frozen=True)
+class DayChange:
+    day: dt.date
+    net: int
+    members: int  # at the end of the day: the chart's total
+
+    @property
+    def net_text(self) -> str:
+        return signed(self.net)
+
+    @property
+    def tone(self) -> str:
+        return tone(self.net)
+
+
+@dataclass(frozen=True)
+class Daily:
+    range: DayRange
+    days: list[DayChange]  # newest first; empty when the range is
+
+    @property
+    def total(self) -> int:
+        return sum(d.net for d in self.days)
+
+    @property
+    def total_text(self) -> str:
+        return signed(self.total)
+
+    @property
+    def total_tone(self) -> str:
+        return tone(self.total)
+
+
+def tone(n: int) -> str:
+    """The class of a signed number: up (green), down (red), none for 0. The sign is printed too."""
+    return "up" if n > 0 else "down" if n < 0 else ""
+
+
+def read_daily(conn: psycopg.Connection, as_of: str, scope: Sequence[int], rng: DayRange) -> Daily:
+    if rng.empty:
+        return Daily(rng, [])
+    rows = conn.execute(_DAILY, {"as_of": as_of, "scope": list(scope), "start": rng.start, "end": rng.end}).fetchall()
+    return Daily(rng, [DayChange(r[0], int(r[1]), int(r[2])) for r in rows])
