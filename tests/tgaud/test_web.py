@@ -550,6 +550,17 @@ def test_telegram_text_is_escaped_everywhere(fresh_web):
                  web.get("/reports/unique", as_of=NOW_ARG), web.get("/reports/asof", chat=str(A), date="2026-11-07")):
         ok(page)
         assert "<script" not in page.text and escaped in page.text, page.text
+    # the overview's chart (legend, hover titles, daily values) and ladder: A gained 1 over 24 h
+    with psycopg.connect(web.dsn) as c:
+        c.execute("UPDATE tg.chat SET username = %s WHERE chat_id = %s", ('u"<i>', A))
+        c.commit()
+    page = ok(web.get("/", as_of=NOW_ARG, window="24h"))
+    svg = page.text.split('<svg class="plot"', 1)[1].split("</svg>", 1)[0]
+    ladder = page.text.split('<table class="ladder">', 1)[1].split("</table>", 1)[0]
+    legend = page.text.split('<ul class="legend">', 1)[1].split("</ul>", 1)[0]
+    daily_values = page.text.split('<details class="daily">', 1)[1].split("</details>", 1)[0]
+    for part in (svg, ladder, legend, daily_values):
+        assert escaped in part and "&#34;&lt;i&gt;" in part and "<script" not in part and "<i>" not in part, part
     link = pair_link(ok(web.get("/overlap")), A, B)
     page = ok(web.get("/overlap/pair", **link))
     assert "<script" not in page.text and escaped in page.text
@@ -621,7 +632,7 @@ def test_serve_without_the_proxy_token_refuses_to_start_the_web_ui(pg, migrated_
 def test_every_page_renders_on_an_empty_database(pg, migrated_dsn):
     client, database, _ = make_client(pg, migrated_dsn)
     try:
-        for path, params in (("/", {}), ("/overlap", {}), ("/user", {}),  ("/campaigns", {}),
+        for path, params in (("/", {}), ("/", {"span": "all", "window": "30d"}), ("/overlap", {}), ("/user", {}),  ("/campaigns", {}),
                              ("/reports", {}), ("/reports/coverage", {}), ("/reports/asof", {}),
                              *((f"/reports/{s.name}", {}) for s in pages.reports.PLAIN)):
             page = client.get(path, **params)
@@ -1018,3 +1029,383 @@ def test_a_request_trickled_in_chunks_ends_at_its_deadline(listener):
         assert raw(port, "GET", "/healthz")[0] == 200
     finally:
         web_pkg._Handler.read_deadline = web_pkg.READ_DEADLINE
+
+
+# ------------------------------------------------------------------------------------------------------
+# The overview's subscribers chart and movers ladder (tgaud.web.subscribers)
+# ------------------------------------------------------------------------------------------------------
+
+MV = -1008000000000  # the chats of the movers dataset
+MV_AS_OF = "2026-11-23T12:00:00+00:00"
+GAINS = [("Gain 13", 130), ("Gain 12", 120), ("Gain 11", 110), ("Gain 10", 100), ("Gain 09", 90), ("Tie b", 80),
+         ("Tie a", 80), ("Same", 70), ("Same", 70), ("Gain 05", 60), ("Gain 04", 50), ("Gain 03", 40), ("Gain 02", 30)]
+LOSSES = [(f"Loss {k:02d}", -10 * k) for k in range(12, 0, -1)]
+
+
+def add_chat(c, chat_id: int, title: str, username: str | None = None, tracked: bool = True) -> int:
+    c.execute("INSERT INTO tg.chat (chat_id, chat_type, title, username, tracked, bot_status) "
+              "VALUES (%s, 'channel', %s, %s, %s, 'administrator')", (chat_id, title, username, tracked))
+    return chat_id
+
+
+def add_samples(c, chat_id: int, *points) -> None:
+    """(time, reported) or (time, reported, net_events); net_events None = a pending sample."""
+    for p in points:
+        c.execute("INSERT INTO tg.count_sample (chat_id, sampled_at, reported, known_open, net_events) "
+                  "VALUES (%s, %s, %s, 0, %s)", (chat_id, p[0], p[1], p[2] if len(p) > 2 else 0))
+
+
+def mover_chats() -> list[dict]:
+    """The ranked chats: base (7 d before) 1000 + 37 i, a sample 30 d before (base - 5 i), one a day before
+    (cur - i: every chat gains i over 24 h) and the current one (base + change)."""
+    out = []
+    for i, (title, change) in enumerate(GAINS + LOSSES, start=1):
+        base = 1000 + 37 * i
+        cur = base + change
+        out.append({"id": MV - i, "title": title, "base": base, "cur": cur, "change": change, "d24": i,
+                    "d30": change + 5 * i})
+    return out
+
+
+@pytest.fixture(scope="module")
+def movers_dsn(pg) -> str:
+    dsn = pg.make_db(migrated=True)
+    with psycopg.connect(dsn) as c:
+        for m in mover_chats():
+            add_chat(c, m["id"], m["title"], "g13" if m["title"] == "Gain 13" else None)
+            add_samples(c, m["id"], ("2026-10-20 12:00+00", m["base"] - 5 * (MV - m["id"])),
+                        ("2026-11-16 12:00+00", m["base"]), ("2026-11-22 12:00+00", m["cur"] - m["d24"]),
+                        ("2026-11-23 12:00+00", m["cur"]))
+        add_chat(c, MV - 100, "Flat", "flat_chat")
+        add_samples(c, MV - 100, ("2026-10-20 12:00+00", 5000), ("2026-11-16 12:00+00", 5000),
+                    ("2026-11-23 11:00+00", 5000))
+        add_chat(c, MV - 101, "Old")  # its one sample predates every span: carried forward
+        add_samples(c, MV - 101, ("2026-09-01 12:00+00", 3000))
+        add_chat(c, MV - 102, "Young", "young")  # starts mid-span, after the 7 d base: not ranked over 7 d
+        add_samples(c, MV - 102, ("2026-11-20 12:00+00", 2500), ("2026-11-23 11:00+00", 2600),
+                    ("2026-11-23 13:00+00", 1))  # after as_of
+        add_chat(c, MV - 103, "Silent")  # no sample at all
+        add_chat(c, MV - 104, "Outsider", tracked=False)
+        add_samples(c, MV - 104, ("2026-11-16 12:00+00", 10), ("2026-11-23 11:00+00", 90000))
+        # after as_of: would make Loss 12 the biggest chat and the biggest gainer
+        add_samples(c, MV - 14, ("2026-11-23 12:05+00", 999999))
+        c.execute("ANALYZE")
+    return dsn
+
+
+@pytest.fixture(scope="module")
+def movers(pg, movers_dsn):
+    client, database, _ = make_client(pg, movers_dsn)
+    yield client
+    database.close()
+
+
+def plain(text: str) -> str:
+    """A cell as the page shows it, with ASCII spaces and minus: '−1 204' -> '-1 204'."""
+    return " ".join(text.replace("−", "-").split())
+
+
+def ladder_of(page: Page) -> list[list[str]]:
+    return [[plain(c) for c in r] for r in next(t for t in page.tables() if t and t[0][0].startswith("LOST"))]
+
+
+def ladder_sides(page: Page) -> tuple[list[list[str]], list[str], list[list[str]]]:
+    """(losers top to bottom, the spread row, gainers top to bottom), each row [change, %, '', chat]."""
+    rows = ladder_of(page)
+    assert rows[0][0].startswith("LOST") and rows[-1][0].startswith("GROWN"), rows
+    mid = next(i for i, r in enumerate(rows) if r[0].startswith(("total", "no chat to compare")))
+    return rows[1:mid], rows[mid], rows[mid + 1:-1]
+
+
+def legend_of(page: Page) -> dict[str, tuple[str, int | None]]:
+    """The legend: band class and value by label ('Gain 13 @u13', 'Other (21 chats)')."""
+    block = page.text.split('<ul class="legend">', 1)[1].split("</ul>", 1)[0]
+    out = {}
+    for css, body in re.findall(r'<li class="(b\d|bo)">(.*?)</li>', block, re.S):
+        who = re.search(r'<span class="who">(.*?)</span>\s*<span class="val">', body, re.S).group(1)
+        val = re.search(r'<span class="val">(.*?)</span>', body).group(1)
+        out[plain(html.unescape(re.sub(r"<[^>]+>", "", who)))] = (css, int(plain(val).replace(" ", "")))
+    return out
+
+
+def daily(page: Page) -> list[dict[str, str]]:
+    return [{k: plain(v) for k, v in r.items()} for r in page.table_with("Total")]
+
+
+def number(text: str) -> int:
+    return int(plain(text).replace(" ", ""))
+
+
+def pct(change: int, base: int) -> str:
+    from decimal import ROUND_HALF_UP, Decimal
+
+    p = (Decimal(change) * 100 / Decimal(base)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+    return f"{'+' if change > 0 else '-'}{abs(p)} %"
+
+
+def test_the_ladder_shows_the_top_ten_each_way_with_the_spread(movers):
+    page = ok(movers.get("/", as_of=MV_AS_OF))
+    losers, spread, gainers = ladder_sides(page)
+    by = {m["title"]: m for m in mover_chats()}
+    # biggest loss on the very top, Loss 03 the 10th; Loss 02 and Loss 01 cut
+    assert [r[3] for r in losers] == [f"Loss {k:02d}" for k in range(12, 2, -1)]
+    assert [r[0] for r in losers] == [f"-{10 * k}" for k in range(12, 2, -1)]
+    assert losers[0][1] == pct(-120, by["Loss 12"]["base"])
+    # biggest gain on the very bottom; ties by title (Tie a before Tie b), then chat id (the two "Same")
+    assert [r[3] for r in gainers] == ["Gain 05", "Same", "Same", "Tie b", "Tie a", "Gain 09", "Gain 10", "Gain 11",
+                                       "Gain 12", "Gain 13 @g13"]
+    assert [r[0] for r in gainers] == ["+60", "+70", "+70", "+80", "+80", "+90", "+100", "+110", "+120", "+130"]
+    assert gainers[-1][1] == pct(130, by["Gain 13"]["base"])
+    same = re.findall(r'<a href="/reports/growth\?chat=(-?\d+)" title="Same">', page.text.split('class="ladder"')[1])
+    assert same == [str(MV - 8), str(MV - 9)]  # the higher-ranked "Same" (lower chat id) sits farther from the spread
+    # the spread: every chat with a base (Flat and Old unchanged), not only the 20 shown
+    ranked = mover_chats()
+    total = sum(m["change"] for m in ranked)
+    bases = sum(m["base"] for m in ranked) + 5000 + 3000
+    assert spread == [f"total +{total} ({pct(total, bases)})"]
+    # Young (no sample 7 d before) and Silent (none at all) are left out, and said so; the untracked chat is nowhere
+    assert "2 tracked chats have no count sample from 7d before the as-of time and are not ranked" in plain(page.text)
+    assert "Young" not in [r[3] for r in losers + gainers] and "Outsider" not in page.text
+    # one bar scale for both sides: the biggest change (130) is the full bar, Loss 12 (-120) 120/130 of it
+    widths = [float(w) for w in re.findall(r'<td class="bar"><svg[^>]*><rect width="([0-9.]+)"', page.text)]
+    assert widths[0] == pytest.approx(100 * 120 / 130, abs=0.1) and widths[-1] == 100.0
+
+
+def test_the_ladder_window_switches_and_its_links(movers):
+    by = {m["title"]: m for m in mover_chats()}
+    day = ok(movers.get("/", as_of=MV_AS_OF, window="24h", span="all"))
+    losers, spread, gainers = ladder_sides(day)
+    assert losers == [["No chat lost subscribers over 24h."]]
+    # every chat gained i over 24 h; Young is ranked now (2500 -> 2600) and is the biggest
+    assert gainers[-1][:1] + gainers[-1][3:] == ["+100", "Young @young"]
+    assert gainers[-2][0] == f"+{by['Loss 01']['d24']}"
+    month = ok(movers.get("/", as_of=MV_AS_OF, window="30d"))
+    losers, _, gainers = ladder_sides(month)
+    assert gainers[-1][0] == "+135" and gainers[-1][3] == "Gain 13 @g13"  # 130 + 5 x 1 over 30 d
+    assert ladder_of(month)[0] == ["LOST (30d)"]
+    # the window links keep span and as_of; the span links keep window and as_of; the current one is marked
+    links = {u: parse_qsl(u.split("?", 1)[1].split("#")[0]) for u in urls(day) if u.startswith("/?")}
+    window_links = sorted(dict(q)["window"] for u, q in links.items() if u.endswith("#movers"))
+    span_links = sorted(dict(q)["span"] for u, q in links.items() if u.endswith("#subscribers"))
+    assert window_links == ["24h", "30d", "7d"] and span_links == ["30d", "90d", "all"]
+    for u, q in links.items():
+        if u.endswith("#movers"):
+            assert dict(q)["span"] == "all" and dict(q)["as_of"] == MV_AS_OF, u
+        if u.endswith("#subscribers"):
+            assert dict(q)["window"] == "24h" and dict(q)["as_of"] == MV_AS_OF, u
+    assert re.search(r'#movers" aria-current="true">24h<', day.text)
+    assert re.search(r'#subscribers" aria-current="true">all<', day.text)
+    # no as_of in the request: none in the links either
+    live = ok(movers.get("/"))
+    assert not any("as_of" in u for u in urls(live) if u.startswith("/?"))
+    # an unknown choice is a 400, like the page's other bad parameters
+    for bad in ({"window": "1w"}, {"span": "365d"}, {"window": "7D"}):
+        page = movers.get("/", **bad)
+        assert page.status == 400 and "must be one of" in page.text, bad
+
+
+def test_the_chart_stacks_every_tracked_chat_with_stable_colors(movers):
+    page = ok(movers.get("/", as_of=MV_AS_OF, span="30d"))
+    days = daily(page)
+    assert len(days) == 30 and days[0]["Day"] == "2026-11-23" and days[-1]["Day"] == "2026-10-25"
+    assert page.text.count('class="hit"') == 30
+    # the 7 largest at as_of have their own color, in that order; Loss 12's 999 999 after as_of doesn't count
+    sizes = [(m["cur"], m["title"], m["id"]) for m in mover_chats()] + [(5000, "Flat", MV - 100),
+                                                                       (3000, "Old", MV - 101),
+                                                                       (2600, "Young", MV - 102)]
+    top = sorted(sizes, key=lambda s: (-s[0], s[1], s[2]))[:7]
+    legend = legend_of(page)
+    assert [css for css, _ in legend.values()] == ["b1", "b2", "b3", "b4", "b5", "b6", "b7", "bo"]
+    names = list(legend)
+    assert names[:3] == ["Flat @flat_chat", "Old", "Young @young"]
+    assert [n.split(" @")[0] for n in names[:7]] == [t[1] for t in top]
+    others = len(sizes) - 7
+    assert names[7] == f"Other ({others} chats)"
+    # the legend's values are the last day, and equal to the table's Reported
+    table = {r["Chat"].split(" -100")[0]: r for r in page.table_with("Coverage")}
+    for name, (_, value) in legend.items():
+        if not name.startswith("Other"):
+            assert value == int(table[name.split(" @")[0]]["Reported"]), name
+    assert number(days[0]["Total"]) == sum(s[0] for s in sizes)
+    # carried forward: Old's one sample (2026-09-01) on every day; Young from its first day
+    assert {r["Old"] for r in days} == {"3 000"}
+    young = {r["Day"]: number(r["Young @young"]) for r in days}
+    assert young["2026-11-19"] == 0 and young["2026-11-20"] == 2500 and young["2026-11-23"] == 2600
+    # a hover title per day: the date, the total, every band
+    last = re.findall(r"<title>(.*?)</title>", page.text, re.S)[-1]
+    assert plain(last).startswith(f"2026-11-23 · total {grouped_plain(sum(s[0] for s in sizes))}")
+    assert f"Other ({others} chats): " in last and "Flat @flat_chat: 5" in plain(last)
+    # color follows the chat, not the span shown
+    for span in ("90d", "all"):
+        again = legend_of(ok(movers.get("/", as_of=MV_AS_OF, span=span)))
+        assert {n: css for n, (css, _) in again.items()} == {n: css for n, (css, _) in legend.items()}, span
+    # all: from the first sample of any tracked chat (Old's, 2026-09-01)
+    assert daily(ok(movers.get("/", as_of=MV_AS_OF, span="all")))[-1]["Day"] == "2026-09-01"
+    # server-side SVG and CSS classes only: the CSP allows no inline style
+    assert ' style="' not in page.text and "<style" not in page.text and "<script" not in page.text
+
+
+def grouped_plain(n: int) -> str:
+    return f"{n:,}".replace(",", " ")
+
+
+def test_a_far_future_as_of_ends_the_chart_today_and_answers_quickly(movers, movers_dsn):
+    import time
+
+    started = time.monotonic()
+    page = ok(movers.get("/", as_of="9999-01-01", span="all"))
+    took = time.monotonic() - started
+    today = q(movers_dsn, "SELECT (now() AT TIME ZONE 'UTC')::date")[0][0]
+    days = daily(page)
+    assert days[0]["Day"] == today.isoformat() and days[-1]["Day"] == "2026-09-01"
+    assert took < 2, took
+    # the ladder reads as_of as given: 7 d before 9999-01-01 every chat is flat
+    losers, spread, gainers = ladder_sides(page)
+    assert losers == [["No chat lost subscribers over 7d."]] and spread[0].startswith("total 0")
+
+
+def one_db(pg, build) -> tuple[Client, WebDb]:
+    dsn = pg.make_db(migrated=True)
+    with psycopg.connect(dsn) as c:
+        build(c)
+    client, database, _ = make_client(pg, dsn)
+    client.dsn = dsn
+    return client, database
+
+
+def test_the_spread_counts_flat_chats_and_guards_a_zero_base(pg):
+    def flat_and_small(c):
+        add_samples(c, add_chat(c, MV - 1, "Big flat"), ("2026-11-16 00:00+00", 50000), ("2026-11-23 00:00+00", 50000))
+        add_samples(c, add_chat(c, MV - 2, "Small"), ("2026-11-16 00:00+00", 200), ("2026-11-23 00:00+00", 300))
+
+    client, database = one_db(pg, flat_and_small)
+    try:
+        losers, spread, gainers = ladder_sides(ok(client.get("/", as_of=MV_AS_OF)))
+        assert spread == ["total +100 (+0.2 %)"]  # 100 of 50 200, not of the shown chats' 200
+        assert losers == [["No chat lost subscribers over 7d."]] and gainers == [["+100", "+50.0 %", "", "Small"]]
+    finally:
+        database.close()
+
+    def from_zero(c):
+        add_samples(c, add_chat(c, MV - 1, "Born"), ("2026-11-16 00:00+00", 0), ("2026-11-23 00:00+00", 10))
+        add_samples(c, add_chat(c, MV - 2, "Empty"), ("2026-11-16 00:00+00", 0), ("2026-11-23 00:00+00", 0))
+
+    client, database = one_db(pg, from_zero)
+    try:
+        losers, spread, gainers = ladder_sides(ok(client.get("/", as_of=MV_AS_OF)))
+        assert spread == ["total +10"] and gainers == [["+10", "", "", "Born"]]  # no % of a zero base
+    finally:
+        database.close()
+
+
+def test_tracked_chats_without_samples_render_both_blocks_empty(pg):
+    client, database = one_db(pg, lambda c: add_chat(c, MV - 1, "Nothing yet"))
+    try:
+        page = ok(client.get("/", span="all", window="30d"))
+        assert "nothing to chart" in page.text and "no chat to compare yet" in page.text
+        assert "No chat gained subscribers over 30d." in page.text
+        assert "1 tracked chat has no count sample from 30d before the as-of time and is not ranked" in plain(page.text)
+    finally:
+        database.close()
+
+
+def test_the_chart_reads_a_pending_sample_the_rollup_does_not_have_yet(pg):
+    import clidb
+
+    def pending(c):
+        chat = add_chat(c, MV - 1, "Pending")
+        c.execute("INSERT INTO tg.coverage (chat_id, period) VALUES (%s, tstzrange('2026-11-01+00', NULL))", (chat,))
+        add_samples(c, chat, ("2026-11-20 10:00+00", 100, 0), ("2026-11-20 23:50+00", 120, None))
+
+    client, database = one_db(pg, pending)
+    try:
+        clidb.run_rollups(client.dsn, ts("2026-11-22 12:00"))
+        eod = q(client.dsn, "SELECT reported_eod FROM stats.chat_day WHERE chat_id = %s AND day = '2026-11-20'", MV - 1)
+        assert eod == [(100,)]  # the rollup: finalized samples only
+        days = {r["Day"]: number(r["Pending"]) for r in daily(ok(client.get("/", as_of="2026-11-22T12:00:00+00:00")))}
+        assert days["2026-11-20"] == 120 and days["2026-11-22"] == 120 and days["2026-11-19"] == 0
+    finally:
+        database.close()
+
+
+def test_a_future_as_of_takes_todays_later_sample_and_makes_no_column_for_tomorrow(pg):
+    holder = {}
+
+    def build(c):
+        now, midnight = c.execute("SELECT now(), date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' "
+                                  "+ interval '1 day'").fetchone()
+        if midnight - now < dt.timedelta(minutes=2):
+            pytest.skip("too close to UTC midnight: today could end between the setup and the request")
+        add_samples(c, add_chat(c, MV - 1, "Today"), (midnight - dt.timedelta(days=1, hours=12), 100),
+                    (now + (midnight - now) / 2, 150))  # later today than the request's now()
+        add_samples(c, add_chat(c, MV - 2, "Tomorrow"), (midnight + dt.timedelta(hours=1), 70))
+        holder.update(today=(midnight - dt.timedelta(days=1)).date(), as_of=midnight + dt.timedelta(hours=6))
+
+    client, database = one_db(pg, build)
+    try:
+        page = ok(client.get("/", as_of=holder["as_of"].isoformat(), window="24h"))
+        days = daily(page)
+        assert days[0]["Day"] == holder["today"].isoformat()  # no column for tomorrow
+        assert number(days[0]["Today"]) == 150 and number(days[0]["Total"]) == 150
+        assert legend_of(page)["Today"] == ("b1", 150)
+        # the ladder and the table read as_of as given: Tomorrow's count is there, but has no base 24 h before
+        losers, spread, gainers = ladder_sides(page)
+        assert gainers == [["+50", "+50.0 %", "", "Today"]]
+        assert row(page.table_with("Coverage"), Chat="Tomorrow")["Reported"] == "70"
+    finally:
+        database.close()
+
+
+def test_the_window_and_the_days_ignore_the_sessions_time_zone(pg):
+    """Across the 2026-03-29 DST change in Europe/Belgrade: 7 d before 2026-03-30 12:00 UTC is 03-23 12:00 UTC (the
+    session calendar would say 13:00 and take the 12:30 sample), and a day is a UTC day."""
+    chat = MV - 1
+
+    def dst(c):
+        add_samples(c, add_chat(c, chat, "Belgrade"), ("2026-03-23 12:00+00", 100), ("2026-03-23 12:30+00", 200),
+                    ("2026-03-29 23:30+00", 220), ("2026-03-30 12:00+00", 250))
+
+    dsn = pg.make_db(migrated=True)
+    with psycopg.connect(dsn) as c:
+        dst(c)
+    cfg = make_config(pg, dsn)
+    database = WebDb(lambda: psycopg.connect(cfg.dsn("web"), autocommit=False, options="-c TimeZone=Europe/Belgrade"))
+    client = Client(WebApp(cfg, database, PROXY_TOKEN.encode()))
+    try:
+        with database.read() as conn:
+            assert conn.execute("SHOW TimeZone").fetchone()[0] == "Europe/Belgrade"
+        page = ok(client.get("/", as_of="2026-03-30T12:00:00+00:00", window="7d", span="30d"))
+        assert ladder_sides(page)[2] == [["+150", "+150.0 %", "", "Belgrade"]]
+        days = {r["Day"]: number(r["Belgrade"]) for r in daily(page)}
+        assert min(days) == "2026-03-01" and max(days) == "2026-03-30" and len(days) == 30
+        assert days["2026-03-22"] == 0 and days["2026-03-23"] == 200 and days["2026-03-29"] == 220
+        assert days["2026-03-30"] == 250
+    finally:
+        database.close()
+
+
+def test_a_day_is_its_latest_sample_before_midnight_in_its_last_half_hour_or_earlier(pg):
+    """The chart's probe reads the day's last half hour first (index count_sample_day_end), then the primary key:
+    the value is the latest sample before the next UTC midnight and at or before as_of either way."""
+    def samples(c):
+        add_samples(c, add_chat(c, MV - 1, "Edges"),
+                    ("2026-11-18 22:00+00", 90),  # the sampler stopped early that day: no half-hour sample
+                    ("2026-11-19 23:35+00", 100), ("2026-11-19 23:45+00", 110, None),  # pending: counts
+                    ("2026-11-20 00:00+00", 120),  # midnight belongs to the next day
+                    ("2026-11-20 23:29:59+00", 130), ("2026-11-20 23:30+00", 140))
+
+    client, database = one_db(pg, samples)
+    try:
+        def days(as_of: str) -> dict[str, int]:
+            return {r["Day"]: number(r["Edges"]) for r in daily(ok(client.get("/", as_of=as_of, span="30d")))}
+
+        full = days("2026-11-21T12:00:00+00:00")
+        assert (full["2026-11-17"], full["2026-11-18"], full["2026-11-19"]) == (0, 90, 110)
+        assert (full["2026-11-20"], full["2026-11-21"]) == (140, 140)
+        assert days("2026-11-19T23:40:00+00:00")["2026-11-19"] == 100  # as_of cuts the half hour
+        assert days("2026-11-19T23:00:00+00:00")["2026-11-19"] == 90  # before the half hour: the earlier day's
+        cut = days("2026-11-20T00:00:00+00:00")
+        assert cut["2026-11-19"] == 110 and cut["2026-11-20"] == 120
+        assert days("2026-11-20T23:30:00+00:00")["2026-11-20"] == 140
+    finally:
+        database.close()
