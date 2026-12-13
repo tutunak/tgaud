@@ -46,7 +46,7 @@ connection during an import. SIGTERM cancels the statement in flight.
 
 | Path | What | Reads |
 |---|---|---|
-| `/` | every tracked chat: Telegram's count, known, suspect, coverage, mismatch, residual of 24 h, open gaps, pending probes, last good snapshot, gap flags; both rollups' as-of | `tgaud coverage`'s table, block 9b, `stats.rollup_run` |
+| `/?span=&window=&as_of=` | a stacked chart of Telegram's count of every tracked chat by UTC day (`span` 30d, **90d**, all; the 7 largest at as-of in their own color, the rest as Other; hover a day for its numbers, a table of the daily values below it); the movers ladder: the 10 chats that lost most and the 10 that grew most over `window` (24h, **7d**, 30d), losses on top, gains below, the net of every chat between them; then every tracked chat: Telegram's count, known, suspect, coverage, mismatch, residual of 24 h, open gaps, pending probes, last good snapshot, gap flags; both rollups' as-of | `tg.count_sample` (the latest sample at or before as-of, pending ones too: tgaud.web.subscribers, index `count_sample_day_end`), `tgaud coverage`'s table, block 9b, `stats.rollup_run` |
 | `/overlap?chat=…` | the pair matrix of a scope: shared count, % of the row and of the column in each cell (also on hover), Jaccard as the shade | block 1 |
 | `/overlap/pair?a=&b=&gen=&side=&page=` | one cell: in both, only in A, only in B, and the people, 100 per page | block 1 (counts), block **1b** (list) |
 | `/user` (POST `q` = id or @name) | chats now, every stay with start/end and how sure, campaigns entered, messages per group | blocks 2b, **2c**, **2d** |

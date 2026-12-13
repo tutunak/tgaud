@@ -10,6 +10,86 @@
 {% if not rows %}
 <p class="empty">No tracked chat yet: add the bot as an admin to a chat.</p>
 {% else %}
+<div class="movers-grid">
+<section class="block" id="subscribers" aria-labelledby="subscribers-h">
+  <div class="block-head">
+    <h2 id="subscribers-h">Subscribers</h2>
+    <nav class="switch" aria-label="Chart span">{% for s in spans %}<a href="/?{{ qs(span=s, window=keep.window, as_of=keep.as_of) }}#subscribers"{% if s == span %} aria-current="true"{% endif %}>{{ s }}</a>{% endfor %}</nav>
+  </div>
+  {% if chart %}
+  <figure class="chart">
+    <svg class="plot" viewBox="0 0 {{ chart.width }} {{ chart.height }}" role="img" aria-label="Subscribers of the tracked chats by day, stacked">
+      <g class="grid">{% for t in chart.y_ticks %}<line x1="{{ chart.left }}" x2="{{ chart.right }}" y1="{{ t.at|coord }}" y2="{{ t.at|coord }}"{% if loop.first %} class="base"{% endif %}/>{% endfor %}</g>
+      {% for b in chart.bands %}
+      <g class="band {{ b.css }}"><path class="area" d="{{ b.area }}"/>{% if b.edge %}<path class="edge" d="{{ b.edge }}"/>{% endif %}</g>
+      {% endfor %}
+      <g class="y-labels">{% for t in chart.y_ticks %}<text class="full" x="{{ chart.left - 6 }}" y="{{ t.at|coord }}">{{ t.label }}</text><text class="short" x="{{ chart.left - 6 }}" y="{{ t.at|coord }}">{{ t.short }}</text>{% endfor %}</g>
+      <g class="x-labels">{% for t in chart.x_ticks %}<text x="{{ t.at|coord }}" y="{{ chart.bottom + 6 }}" text-anchor="{{ t.anchor }}"{% if t.alt %} class="alt"{% endif %}>{{ t.label }}</text>{% endfor %}</g>
+      <g class="hits">{% for h in chart.hits %}<rect class="hit" x="{{ h.x|coord }}" y="{{ chart.top }}" width="{{ h.width|coord }}" height="{{ chart.bottom - chart.top }}"><title>{{ h.title }}</title></rect>{% endfor %}</g>
+    </svg>
+    <figcaption>{{ chart.days[0].isoformat() }} – {{ chart.days[-1].isoformat() }} UTC, {{ chart.days|length }} day{{ "" if chart.days|length == 1 else "s" }}: {{ chart.totals[-1]|grouped }} subscribers on the last day</figcaption>
+  </figure>
+  <ul class="legend">
+  {% for b in chart.bands %}
+    <li class="{{ b.css }}"><svg class="sw" viewBox="0 0 10 10" aria-hidden="true"><rect class="swatch" width="10" height="10" rx="2"/></svg>
+      <span class="who">{% if b.chat %}<a href="/reports/growth?{{ qs(chat=b.chat.chat_id) }}" title="{{ b.chat.name }}">{{ b.chat.title }}</a>{% if b.chat.username %} <span class="muted">@{{ b.chat.username }}</span>{% endif %}{% else %}{{ b.label }}{% endif %}</span>
+      <span class="val">{{ b.values[-1]|grouped }}</span></li>
+  {% endfor %}
+  </ul>
+  <p class="hint">Telegram's member count of every tracked chat at the end of each UTC day (its latest count sample, at or before the as-of time), stacked: the top edge is the total. The 7 largest chats at the as-of time have their own color. Hover a day for its numbers.</p>
+  <details class="daily">
+    <summary>Daily values</summary>
+    <div class="scroll">
+    <table class="data compact">
+      <thead><tr><th>Day</th><th class="num">Total</th>{% for b in chart.bands %}<th class="num">{{ b.label }}</th>{% endfor %}</tr></thead>
+      <tbody>
+      {% for d, total, values in chart.table %}
+        <tr><td class="nw">{{ d.isoformat() }}</td><td class="num">{{ total|grouped }}</td>{% for v in values %}<td class="num">{{ v|grouped }}</td>{% endfor %}</tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </details>
+  {% else %}
+  <p class="empty">No count sample at or before {{ as_of|when }} yet: nothing to chart.</p>
+  {% endif %}
+</section>
+
+{% set w = ladder.window %}
+{% macro mover(m, side) %}<tr class="{{ side }}"><td class="num chg">{{ m.change_text }}</td><td class="num pct">{{ m.pct_text }}</td><td class="bar"><svg viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true"><rect width="{{ m.bar|coord }}" height="10"/></svg></td><td class="who"><a href="/reports/growth?{{ qs(chat=m.chat.chat_id) }}" title="{{ m.chat.name }}">{{ m.chat.title }}</a>{% if m.chat.username %} <span class="muted">@{{ m.chat.username }}</span>{% endif %}</td></tr>{% endmacro %}
+<section class="block" id="movers" aria-labelledby="movers-h">
+  <div class="block-head">
+    <h2 id="movers-h">Movers</h2>
+    <nav class="switch" aria-label="Ladder window">{% for x in windows %}<a href="/?{{ qs(window=x, span=keep.span, as_of=keep.as_of) }}#movers"{% if x == w %} aria-current="true"{% endif %}>{{ x }}</a>{% endfor %}</nav>
+  </div>
+  <table class="ladder">
+    <colgroup><col class="c-chg"><col class="c-pct"><col class="c-bar"><col class="c-who"></colgroup>
+    <tbody class="lost">
+      <tr class="head"><th colspan="4" scope="colgroup">LOST ({{ w }})</th></tr>
+      {% for m in ladder.losers %}
+      {{ mover(m, "loss") }}
+      {% else %}
+      <tr class="none"><td colspan="4">No chat lost subscribers over {{ w }}.</td></tr>
+      {% endfor %}
+    </tbody>
+    <tbody class="spread">
+      <tr><td colspan="4"><div class="rule">{% if ladder.compared %}<span>total <b>{{ ladder.total_text }}</b>{% if ladder.total_pct is not none %} ({{ ladder.total_pct_text }}){% endif %}</span>{% else %}<span>no chat to compare yet</span>{% endif %}</div></td></tr>
+    </tbody>
+    <tbody class="grown">
+      {% for m in ladder.gainers %}
+      {{ mover(m, "gain") }}
+      {% else %}
+      <tr class="none"><td colspan="4">No chat gained subscribers over {{ w }}.</td></tr>
+      {% endfor %}
+      <tr class="head"><th colspan="4" scope="colgroup">GROWN ({{ w }})</th></tr>
+    </tbody>
+  </table>
+  {% if ladder.left_out %}<p class="hint">{{ ladder.left_out }} tracked chat{{ " has" if ladder.left_out == 1 else "s have" }} no count sample from {{ w }} before the as-of time and {{ "is" if ladder.left_out == 1 else "are" }} not ranked.</p>{% endif %}
+  <p class="hint">The change in Telegram's member count from {{ w }} before the as-of time to the as-of time, the top 10 each way by the number of subscribers, % of the count at the start. The total is the net of every chat with a count at the start ({{ ladder.compared }}), unchanged ones included.</p>
+</section>
+</div>
+
+<h2>Chats</h2>
 <div class="scroll">
 <table class="data overview cards">
   <thead>

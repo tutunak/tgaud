@@ -36,7 +36,7 @@ from tgaud.commands import campaigns as campaigns_cmd
 from tgaud.commands import common, reports
 from tgaud.commands.common import CliError, Window
 from tgaud.config import Config
-from tgaud.web import importer, upload
+from tgaud.web import importer, subscribers, upload
 from tgaud.web.app import HttpError, Request, Response, WebDb, db_error_line, finish, redirect, same_origin, \
     text, token_ok
 
@@ -61,6 +61,8 @@ def environment() -> jinja2.Environment:
     env.filters["when"] = common.when
     env.filters["cell"] = common.cell
     env.filters["day"] = lambda v: "-" if v is None else v.astimezone(UTC).strftime("%Y-%m-%d")
+    env.filters["grouped"] = subscribers.grouped
+    env.filters["coord"] = subscribers.coord
     env.globals["qs"] = lambda **kw: urlencode([(k, v) for k, vs in kw.items()
                                                 for v in (vs if isinstance(vs, (list, tuple)) else [vs])
                                                 if v is not None and v != ""])
@@ -230,6 +232,13 @@ def _time(text_: str | None, what: str) -> dt.datetime | None:
         raise HttpError(400, str(e)) from None
 
 
+def _choice(req: Request, field: str, choices: dict[str, Any], default: str) -> str:
+    value = req.arg(field, default)
+    if value not in choices:
+        raise HttpError(400, f"{field} must be one of {', '.join(choices)}")
+    return value
+
+
 def _scope(req: Request, chats: Sequence[common.Chat], field: str = "chat") -> list[int] | None:
     """The `chat` fields: tracked chat ids, in the order given, no repeats; None = every tracked chat."""
     tracked = {c.id for c in chats if c.tracked}
@@ -372,6 +381,8 @@ class WebApp:
 
     def overview(self, req: Request, _m: dict[str, str]) -> Response:
         at = _time(req.arg("as_of"), "as_of")
+        window = _choice(req, "window", subscribers.WINDOWS, subscribers.DEFAULT_WINDOW)
+        span = _choice(req, "span", subscribers.SPANS, subscribers.DEFAULT_SPAN)
         with self.db.read() as conn:
             chats = common.load_chats(conn)
             vals = sql.values(conn, **({"as_of": at.isoformat()} if at else {}))
@@ -382,14 +393,23 @@ class WebApp:
             drift = sql.run(conn, "9b", as_of=vals["as_of_ts"], scope=scope).dicts()
             runs = conn.execute("SELECT rollup, max(as_of) AS as_of, max(finished_at) AS finished_at "
                                 "FROM stats.rollup_run GROUP BY rollup ORDER BY rollup").fetchall()
+            # the chart and the ladder: in the same snapshot as the table, every sample at or before as_of
+            counts = subscribers.read_counts(conn, vals["as_of_ts"], scope, window)
+            banded = subscribers.colored(counts)
+            chart_rows = subscribers.read_chart(conn, vals["as_of_ts"], scope, span, banded)
         residual: dict[int, int] = {}
         for d in drift:
             if d["residual"] is not None:
                 residual[d["chat_id"]] = residual.get(d["chat_id"], 0) + int(d["residual"])
         rows = [dict(r, residual_24h=residual.get(r["chat_id"])) for r in cov]
         rows.sort(key=lambda r: (r["reported"] is None, -(r["reported"] or 0), r["title"] or "", r["chat_id"]))
+        others = sum(1 for c in counts if c.cur is not None) - len(banded)
+        keep = {k: req.arg(k) for k in ("window", "span", "as_of")}  # what the switch links carry over
         return self.render("overview.html", nav="/", title="Overview", as_of=as_of, since=since, rows=rows,
-                           rollups={r[0]: (r[1], r[2]) for r in runs})
+                           rollups={r[0]: (r[1], r[2]) for r in runs},
+                           chart=subscribers.chart(chart_rows, banded, others, span), span=span,
+                           spans=list(subscribers.SPANS), ladder=subscribers.ladder(counts, window),
+                           windows=list(subscribers.WINDOWS), keep=keep)
 
     # --------------------------------------------------------------------------------------------------
     # Overlap matrix and drill-down
