@@ -162,6 +162,12 @@ class Mover:
         return signed(self.change)
 
     @property
+    def bar_width(self) -> str:
+        """The bar's width in its 0-100 viewBox, fine enough for a small move beside a big one (-1 beside +10 000:
+        0.01)."""
+        return f"{self.bar:.6f}".rstrip("0").rstrip(".")
+
+    @property
     def pct_text(self) -> str:
         return "" if self.pct is None else signed_percent(self.change, self.pct)
 
@@ -203,8 +209,8 @@ def ladder(counts: Sequence[Count], window: str) -> Ladder:
     longest = max((abs(m.change) for m in losers + gainers), default=0)
 
     def scaled(ms: list[Mover]) -> list[Mover]:
-        # a bar at least 1 % long: a small change stays visible beside a big one
-        return [Mover(m.chat, m.change, m.pct, max(1.0, 100.0 * abs(m.change) / longest)) for m in ms]
+        # proportional on both sides, no floor: a bar's length is its number of subscribers on the one scale
+        return [Mover(m.chat, m.change, m.pct, 100.0 * abs(m.change) / longest) for m in ms]
 
     total = sum(m.change for m in movers)
     bases = sum(c.base for c in based)

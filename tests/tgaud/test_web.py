@@ -1298,6 +1298,25 @@ def test_the_spread_counts_flat_chats_and_guards_a_zero_base(pg):
         database.close()
 
 
+def test_the_bars_share_one_scale_with_no_floor(pg):
+    """-1, +50 and +10 000: the bars are 0.01, 0.5 and 100 of the longest, so a red and a green bar of the same length
+    are the same number of subscribers, however small."""
+    def moves(c):
+        for k, (title, change) in enumerate((("Down one", -1), ("Up fifty", 50), ("Up ten thousand", 10000)), start=1):
+            add_samples(c, add_chat(c, MV - k, title), ("2026-11-16 00:00+00", 1000),
+                        ("2026-11-23 00:00+00", 1000 + change))
+
+    client, database = one_db(pg, moves)
+    try:
+        page = ok(client.get("/", as_of=MV_AS_OF))
+        losers, _, gainers = ladder_sides(page)
+        assert [r[0] for r in losers + gainers] == ["-1", "+50", "+10 000"]
+        widths = re.findall(r'<td class="bar"><svg[^>]*><rect width="([^"]+)"', page.text)
+        assert widths == ["0.01", "0.5", "100"]
+    finally:
+        database.close()
+
+
 def test_tracked_chats_without_samples_render_both_blocks_empty(pg):
     client, database = one_db(pg, lambda c: add_chat(c, MV - 1, "Nothing yet"))
     try:
