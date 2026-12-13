@@ -1,11 +1,12 @@
-"""Scale of the overview's subscribers chart and movers ladder (tgaud.web.subscribers) on the test server (production
+"""Scale of the overview's subscribers chart, movers ladder and daily change (tgaud.web.subscribers) on the test server (production
 limits: shared_buffers 64 MB, work_mem 2 MB, no parallel workers): 100 tracked chats with a year of drift samples at
 the sampler's real interval (one every 10 minutes per chat, staggered: 365 x 144 = 52 560 a chat, 5 256 000 rows),
 written in time order across the chats the way the sampler writes them; sizes from about 200 to about 50 000.
 
 Target (brief): every query of the chart and the ladder well under a second, never a sequential scan of
 tg.count_sample: the ladder (7 d and 30 d) through the primary key (chat_id, sampled_at), the chart at span 90d and
-all (also with a far-future as_of) through the day-end index count_sample_day_end (migration 013). The plans and
+all (also with a far-future as_of) and the daily change over 365 days through the day-end index count_sample_day_end
+(migration 013). The plans and
 times are printed (pytest -s) and recorded as properties, beside the whole page and the table's own queries.
 
 The year takes about 90 s to build, so the suite runs 90 days (TGAUD_SCALE_OVERVIEW_DAYS, default 90); the brief's
@@ -17,7 +18,7 @@ from __future__ import annotations
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import psycopg
 import pytest
@@ -83,6 +84,8 @@ def test_the_overview_queries_use_the_primary_key_and_stay_under_a_second(scale_
                                                "colored": colored}),
             "chart all, as_of 9999-01-01": (subscribers._CHART, {"as_of": "9999-01-01T00:00:00+00:00",  # noqa: SLF001
                                                                  "scope": scope, "days": None, "colored": colored}),
+            "daily 365d": (subscribers._DAILY, {"as_of": AS_OF, "scope": scope,  # noqa: SLF001
+                                                "start": NOW.date() - timedelta(days=364), "end": NOW.date()}),
         }
         times: dict[str, list[float]] = {}
         for name, (query, params) in runs.items():
@@ -92,7 +95,7 @@ def test_the_overview_queries_use_the_primary_key_and_stay_under_a_second(scale_
             print(f"\n== {name}: {first:.1f} ms, again {second:.1f} ms\n{plan}")
             record_property(f"{name} ms", [first, second])
             assert "Seq Scan on count_sample" not in plan, name
-            assert ("count_sample_day_end" if name.startswith("chart") else "count_sample_pkey") in plan, name
+            assert ("count_sample_pkey" if name.startswith("ladder") else "count_sample_day_end") in plan, name
         c.rollback()
     assert len(banded) == 7 and banded[0].cur == max(x.cur for x in counts)  # the largest chat
     for name, (first, second) in times.items():
@@ -117,7 +120,7 @@ def test_the_page_spends_little_on_the_chart_and_the_ladder(pg, scale_dsn, recor
             sql.run(c, "9b", as_of=vals["as_of_ts"], scope=scope)
             return time.perf_counter() - t
 
-    def new_blocks(as_of: str, span: str, window: str) -> float:
+    def new_blocks(as_of: str, span: str, window: str, start: str | None, end: str | None) -> float:
         with psycopg.connect(scale_dsn) as c:
             t = time.perf_counter()
             counts = subscribers.read_counts(c, as_of, scope, window)
@@ -125,7 +128,11 @@ def test_the_page_spends_little_on_the_chart_and_the_ladder(pg, scale_dsn, recor
             chart = subscribers.chart(subscribers.read_chart(c, as_of, scope, span, banded), banded,
                                       sum(1 for x in counts if x.cur is not None) - len(banded), span)
             subscribers.ladder(counts, window)
-            assert chart is not None
+            rng = subscribers.day_range(start and datetime.fromisoformat(start).date(),
+                                        end and datetime.fromisoformat(end).date(),
+                                        *subscribers.read_bounds(c, as_of, scope))
+            daily = subscribers.read_daily(c, as_of, scope, rng)
+            assert chart is not None and daily.days
             return time.perf_counter() - t
 
     client, database, _ = make_client(pg, scale_dsn)
@@ -133,19 +140,23 @@ def test_the_page_spends_little_on_the_chart_and_the_ladder(pg, scale_dsn, recor
         took, pages = {}, {}
         for name, params in (("span=90d", {"as_of": AS_OF}), ("span=all", {"as_of": AS_OF, "span": "all"}),
                              ("span=all, as_of=9999-01-01", {"as_of": "9999-01-01T00:00:00+00:00", "span": "all"}),
-                             ("window=30d", {"as_of": AS_OF, "window": "30d"})):
+                             ("window=30d", {"as_of": AS_OF, "window": "30d"}),
+                             ("daily 365 days", {"as_of": AS_OF, "from": (NOW - timedelta(days=364)).date().isoformat(),
+                                                 "to": NOW.date().isoformat()})):
             t = time.perf_counter()
             pages[name] = ok(client.get("/", **params))
             page = time.perf_counter() - t
             table = table_queries(params["as_of"])
-            blocks = new_blocks(params["as_of"], params.get("span", "90d"), params.get("window", "7d"))
+            blocks = new_blocks(params["as_of"], params.get("span", "90d"), params.get("window", "7d"),
+                                params.get("from"), params.get("to"))
             took[name] = (page, table, blocks)
             print(f"GET / {name}: {page * 1000:.0f} ms ({len(pages[name].body) // 1024} KiB); the table's own "
-                  f"queries (coverage, 9b) {table * 1000:.0f} ms; the chart and ladder (queries and model) "
+                  f"queries (coverage, 9b) {table * 1000:.0f} ms; the chart, ladder and daily change (queries and model) "
                   f"{blocks * 1000:.0f} ms")
             record_property(f"page {name} seconds", took[name])
     finally:
         database.close()
     assert pages["span=all, as_of=9999-01-01"].text.count('class="hit"') > DAYS  # the chart runs to today
+    assert pages["daily 365 days"].text.count('<td class="nw">') >= min(DAYS, 365) + 90  # the table's days and the chart's
     for name, (_, _, blocks) in took.items():
         assert blocks < 1.0, (name, blocks)

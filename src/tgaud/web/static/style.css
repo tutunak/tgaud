@@ -350,6 +350,21 @@ details.daily summary { cursor: pointer; color: var(--accent); margin: 0.3rem 0;
 .rule { display: flex; align-items: center; gap: 0.6rem; white-space: nowrap; }
 .rule::before, .rule::after { content: ""; flex: 1 1 0; border-top: 1px solid var(--axis); }
 
+/* overview: the daily change, a GET form for its range (no script); the sign is printed, the color repeats it */
+#daily { margin: 0 0 1rem; }
+form.range { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.6rem; margin: 0; }
+form.range label { flex-direction: row; align-items: center; gap: 0.35rem; }
+form.range input[type="date"] {
+  font: inherit; font-size: 0.9rem; color: var(--ink); background: var(--bg); border: 1px solid var(--line);
+  border-radius: 4px; padding: 0.15rem 0.35rem; min-width: 0; max-width: 100%;
+}
+form.range button { padding: 0.2rem 0.8rem; font-size: 0.9rem; }
+.range-caption { color: var(--muted); font-size: 0.85rem; margin: 0.15rem 0 0.4rem; }
+#daily .scroll { max-width: 34rem; }
+.data.change .up { color: var(--good-ink); }
+.data.change .down { color: var(--bad-ink); }
+.data.change tfoot th, .data.change tfoot td { font-weight: 700; border-top: 2px solid var(--line); border-bottom: 0; }
+
 @media (max-width: 640px) {
   .chart text { font-size: 19px; }
   .chart .y-labels .full { display: none; }

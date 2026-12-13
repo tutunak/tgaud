@@ -14,7 +14,7 @@
 <section class="block" id="subscribers" aria-labelledby="subscribers-h">
   <div class="block-head">
     <h2 id="subscribers-h">Subscribers</h2>
-    <nav class="switch" aria-label="Chart span">{% for s in spans %}<a href="/?{{ qs(span=s, window=keep.window, as_of=keep.as_of) }}#subscribers"{% if s == span %} aria-current="true"{% endif %}>{{ s }}</a>{% endfor %}</nav>
+    <nav class="switch" aria-label="Chart span">{% for s in spans %}<a href="/?{{ qs(span=s, window=keep.window, as_of=keep.as_of, **keep_range) }}#subscribers"{% if s == span %} aria-current="true"{% endif %}>{{ s }}</a>{% endfor %}</nav>
   </div>
   {% if chart %}
   <figure class="chart">
@@ -60,7 +60,7 @@
 <section class="block" id="movers" aria-labelledby="movers-h">
   <div class="block-head">
     <h2 id="movers-h">Movers</h2>
-    <nav class="switch" aria-label="Ladder window">{% for x in windows %}<a href="/?{{ qs(window=x, span=keep.span, as_of=keep.as_of) }}#movers"{% if x == w %} aria-current="true"{% endif %}>{{ x }}</a>{% endfor %}</nav>
+    <nav class="switch" aria-label="Ladder window">{% for x in windows %}<a href="/?{{ qs(window=x, span=keep.span, as_of=keep.as_of, **keep_range) }}#movers"{% if x == w %} aria-current="true"{% endif %}>{{ x }}</a>{% endfor %}</nav>
   </div>
   <table class="ladder">
     <colgroup><col class="c-chg"><col class="c-pct"><col class="c-bar"><col class="c-who"></colgroup>
@@ -88,7 +88,43 @@
   <p class="hint">The change in Telegram's member count from {{ w }} before the as-of time to the as-of time, the top 10 each way by the number of subscribers, % of the count at the start. The total is the net of every chat with a count at the start ({{ ladder.compared }}), unchanged ones included.</p>
 </section>
 </div>
+{% endif %}
 
+{% set r = daily.range %}
+<section class="block" id="daily" aria-labelledby="daily-h">
+  <div class="block-head">
+    <h2 id="daily-h">Daily change</h2>
+    <form class="range" method="get" action="/#daily">
+      {% for k in ("window", "span", "as_of") %}{% if keep[k] %}<input type="hidden" name="{{ k }}" value="{{ keep[k] }}">{% endif %}{% endfor %}
+      <label>From <input type="date" name="from" value="{{ r.from_day.isoformat() }}"></label>
+      <label>To <input type="date" name="to" value="{{ r.to_day.isoformat() }}"></label>
+      <button type="submit">Show</button>
+    </form>
+  </div>
+  {% if r.first_day is none %}
+  <p class="empty">No count sample at or before {{ as_of|when }} yet: no daily change to show.</p>
+  {% elif r.empty %}
+  <p class="empty">No count data for {{ r.from_day.isoformat() }} – {{ r.to_day.isoformat() }}: the counts run from {{ r.first_day.isoformat() }} to {{ r.last_day.isoformat() }} UTC.</p>
+  {% else %}
+  <p class="range-caption">{{ r.start.isoformat() }} – {{ r.end.isoformat() }} UTC, {{ r.days }} day{{ "" if r.days == 1 else "s" }}</p>
+  <div class="scroll">
+  <table class="data compact change">
+    <thead><tr><th>Day</th><th class="num">Net change</th><th class="num">Subscribers</th></tr></thead>
+    <tbody>
+    {% for d in daily.days %}
+      <tr><td class="nw">{{ d.day.isoformat() }}</td><td class="num{{ ' ' ~ d.tone if d.tone }}">{{ d.net_text }}</td><td class="num">{{ d.members|grouped }}</td></tr>
+    {% endfor %}
+    </tbody>
+    <tfoot>
+      <tr class="total"><th scope="row">Total</th><td class="num{{ ' ' ~ daily.total_tone if daily.total_tone }}">{{ daily.total_text }}</td><td></td></tr>
+    </tfoot>
+  </table>
+  </div>
+  {% endif %}
+  <p class="hint">The net change of Telegram's member count over every tracked chat for each UTC day: each chat's count at the end of the day (its latest count sample, at or before the as-of time) minus its count at the end of the day before. A chat counts from the day after its first sample. Subscribers is the total at the end of the day.</p>
+</section>
+
+{% if rows %}
 <h2>Chats</h2>
 <div class="scroll">
 <table class="data overview cards">

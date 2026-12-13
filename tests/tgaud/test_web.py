@@ -632,13 +632,20 @@ def test_serve_without_the_proxy_token_refuses_to_start_the_web_ui(pg, migrated_
 def test_every_page_renders_on_an_empty_database(pg, migrated_dsn):
     client, database, _ = make_client(pg, migrated_dsn)
     try:
-        for path, params in (("/", {}), ("/", {"span": "all", "window": "30d"}), ("/overlap", {}), ("/user", {}),  ("/campaigns", {}),
+        for path, params in (("/", {}), ("/", {"span": "all", "window": "30d"}),
+                             ("/", {"from": "2026-01-01", "to": "2026-12-31"}), ("/overlap", {}), ("/user", {}),
+                             ("/campaigns", {}),
                              ("/reports", {}), ("/reports/coverage", {}), ("/reports/asof", {}),
                              *((f"/reports/{s.name}", {}) for s in pages.reports.PLAIN)):
             page = client.get(path, **params)
             assert page.status == 200, (path, page.text)
         assert client.get("/overlap/pair", a="1", b="2", gen="1").status == 400
         assert client.get("/campaigns/1").status == 404
+        # no tracked chat: the Daily change block still shows its form and its note, without a table
+        page = ok(client.get("/", **{"from": "2026-01-01", "to": "2026-12-31"}))
+        assert "No tracked chat yet" in page.text and '<h2 id="daily-h">Daily change</h2>' in page.text
+        assert 'action="/#daily"' in page.text and 'name="from"' in page.text and 'name="to"' in page.text
+        assert "no daily change to show" in page.text and "Net change" not in page.text
     finally:
         database.close()
 
@@ -1324,6 +1331,8 @@ def test_tracked_chats_without_samples_render_both_blocks_empty(pg):
         assert "nothing to chart" in page.text and "no chat to compare yet" in page.text
         assert "No chat gained subscribers over 30d." in page.text
         assert "1 tracked chat has no count sample from 30d before the as-of time and is not ranked" in plain(page.text)
+        assert 'action="/#daily"' in page.text and "no daily change to show" in page.text
+        assert "Net change" not in page.text
     finally:
         database.close()
 
@@ -1428,3 +1437,173 @@ def test_a_day_is_its_latest_sample_before_midnight_in_its_last_half_hour_or_ear
         assert days("2026-11-20T23:30:00+00:00")["2026-11-20"] == 140
     finally:
         database.close()
+
+
+# ------------------------------------------------------------------------------------------------------
+# The daily change
+# ------------------------------------------------------------------------------------------------------
+
+DC = -1010000000000  # the chats of the daily change dataset
+DC_AS_OF = "2026-09-08T12:00:00+00:00"
+# Every chat starts on Sep 1. Day-end totals: Sep 1 and 2: 116 200; Sep 3: Carry 100 -> 120 (nothing on Sep 2);
+# Sep 4: Big 1 +300, Big 2 -100; Sep 5: Fading 100 -> 90 and Newcomer's first count of 50, both "Other"; Sep 6:
+# Big 1 -500 (pending); Sep 7: nothing; Sep 8: Big 3 +7 before as_of, 999 999 after it.
+DC_DAYS = [("2026-09-08", 7, 115967), ("2026-09-07", 0, 115960), ("2026-09-06", -500, 115960),
+           ("2026-09-05", -10, 116460), ("2026-09-04", 200, 116420), ("2026-09-03", 20, 116220),
+           ("2026-09-02", 0, 116200), ("2026-09-01", 0, 116200)]
+
+
+@pytest.fixture(scope="module")
+def daily_dsn(pg) -> str:
+    dsn = pg.make_db(migrated=True)
+    with psycopg.connect(dsn) as c:
+        for k in range(1, 9):
+            add_samples(c, add_chat(c, DC - k, f"Big {k}"), ("2026-09-01 00:30+00", 10000 + 1000 * k))
+        add_samples(c, DC - 1, ("2026-09-04 12:00+00", 11300), ("2026-09-06 23:50+00", 10800, None))
+        add_samples(c, DC - 2, ("2026-09-04 13:00+00", 11900))
+        add_samples(c, DC - 3, ("2026-09-08 11:00+00", 13007), ("2026-09-08 13:00+00", 999999))
+        add_samples(c, add_chat(c, DC - 9, "Carry"), ("2026-09-01 12:00+00", 100), ("2026-09-03 09:00+00", 120))
+        add_samples(c, add_chat(c, DC - 10, "Fading"), ("2026-09-01 01:00+00", 100), ("2026-09-05 10:00+00", 90))
+        add_samples(c, add_chat(c, DC - 11, "Newcomer"), ("2026-09-05 11:00+00", 50))
+        c.execute("ANALYZE")
+    return dsn
+
+
+@pytest.fixture(scope="module")
+def daily_web(pg, daily_dsn):
+    client, database, _ = make_client(pg, daily_dsn)
+    yield client
+    database.close()
+
+
+def changes(page: Page) -> list[tuple[str, int | None, int | None]]:
+    """The daily change table as (day, net, subscribers), the total row last as ('Total', net, None)."""
+    return [(r["Day"], number(r["Net change"]), number(r["Subscribers"]) if r["Subscribers"] else None)
+            for r in page.table_with("Net change")]
+
+
+def caption(page: Page) -> str:
+    return plain(re.search(r'<p class="range-caption">(.*?)</p>', page.text).group(1))
+
+
+def date_inputs(page: Page) -> tuple[str, str]:
+    return (re.search(r'<input type="date" name="from" value="([^"]*)"', page.text).group(1),
+            re.search(r'<input type="date" name="to" value="([^"]*)"', page.text).group(1))
+
+
+def test_the_daily_change_nets_each_chats_day_end_change_newest_first_with_a_total(daily_web):
+    page = ok(daily_web.get("/", as_of=DC_AS_OF))
+    # the defaults: to = the as_of day, from = 29 days before; clamped to the first sample's day
+    assert date_inputs(page) == ("2026-08-10", "2026-09-08")
+    assert caption(page) == "2026-09-01 – 2026-09-08 UTC, 8 days"
+    rows = changes(page)
+    assert rows[:-1] == DC_DAYS
+    assert rows[-1] == ("Total", -283, None) and sum(n for _, n, _ in DC_DAYS) == -283
+    # Sep 2 has no sample: 0, with Carry's 100 carried in the total; Sep 3 is Carry's +20 against that carried 100
+    by = {d: (n, m) for d, n, m in rows}
+    assert by["2026-09-02"] == (0, 116200) and by["2026-09-03"] == (20, 116220)
+    # Sep 5: Fading -10, Newcomer's first count adds nothing to the net but is in the day's total, as on the chart
+    chart = {r["Day"]: number(r["Total"]) for r in daily(page)}
+    legend = legend_of(page)
+    assert "Other (4 chats)" in legend  # Big 1 (10 800 at as_of), Carry, Fading and Newcomer
+    assert by["2026-09-05"] == (-10, 116460) and chart["2026-09-05"] == 116460
+    assert all(chart[d] == m for d, _, m in DC_DAYS)
+    # the chart's Other band changes by +40 on Sep 5; the net does not read it
+    other = {r["Day"]: number(r["Other (4 chats)"]) for r in daily(page)}
+    assert other["2026-09-05"] - other["2026-09-04"] == 40
+    # the sign and the color: +, U+2212 and 0; up, down and none; the total row too
+    block = page.text.split('<section class="block" id="daily"', 1)[1].split("</section>", 1)[0]
+    cells = dict(re.findall(r'<td class="nw">([0-9-]+)</td><td class="([^"]*)">', block))
+    assert cells["2026-09-04"] == "num up" and cells["2026-09-06"] == "num down" and cells["2026-09-07"] == "num"
+    assert '<td class="num up">+200</td>' in block and '<td class="num down">−500</td>' in block
+    assert '<th scope="row">Total</th><td class="num down">−283</td>' in block
+
+
+def test_the_first_day_of_a_range_takes_the_day_before_as_its_baseline(daily_web):
+    page = ok(daily_web.get("/", as_of=DC_AS_OF, **{"from": "2026-09-03", "to": "2026-09-04"}))
+    assert caption(page) == "2026-09-03 – 2026-09-04 UTC, 2 days"
+    assert changes(page) == [("2026-09-04", 200, 116420), ("2026-09-03", 20, 116220), ("Total", 220, None)]
+    one = ok(daily_web.get("/", as_of=DC_AS_OF, **{"from": "2026-09-06", "to": "2026-09-06"}))
+    assert caption(one) == "2026-09-06 – 2026-09-06 UTC, 1 day"
+    assert changes(one) == [("2026-09-06", -500, 115960), ("Total", -500, None)]  # the pending sample counts
+
+
+def test_the_daily_change_ignores_a_sample_after_as_of(daily_web):
+    before = changes(ok(daily_web.get("/", as_of="2026-09-08T10:00:00+00:00", **{"from": "2026-09-08"})))
+    assert before == [("2026-09-08", 0, 115960), ("Total", 0, None)]
+    after = changes(ok(daily_web.get("/", as_of="2026-09-08T14:00:00+00:00", **{"from": "2026-09-08"})))
+    assert after == [("2026-09-08", 999999 - 13000, 115960 + 999999 - 13000), ("Total", 999999 - 13000, None)]
+
+
+def test_the_daily_range_is_clamped_to_the_days_with_counts(daily_web, daily_dsn):
+    import time
+
+    started = time.monotonic()
+    page = ok(daily_web.get("/", as_of=DC_AS_OF, **{"from": "0001-01-01", "to": "9999-12-31"}))
+    assert time.monotonic() - started < 2
+    assert date_inputs(page) == ("0001-01-01", "9999-12-31")
+    assert caption(page) == "2026-09-01 – 2026-09-08 UTC, 8 days" and changes(page)[:-1] == DC_DAYS
+    # a far-future as_of: to is today (UTC), not as_of's day
+    today = q(daily_dsn, "SELECT (now() AT TIME ZONE 'UTC')::date")[0][0]
+    future = ok(daily_web.get("/", as_of="9999-01-01"))
+    assert date_inputs(future) == ((today - dt.timedelta(days=29)).isoformat(), today.isoformat())
+    # the default from of a to near year 1 stops at 0001-01-01
+    early = ok(daily_web.get("/", as_of=DC_AS_OF, to="0001-01-10"))
+    assert date_inputs(early) == ("0001-01-01", "0001-01-10")
+    assert ("No count data for 0001-01-01 – 0001-01-10: the counts run from 2026-09-01 to 2026-09-08 UTC."
+            in plain(early.text))
+    assert "Net change" not in early.text
+
+
+def test_the_day_range_defaults_check_and_clamp():
+    from tgaud.web import subscribers as s
+
+    d = dt.date
+    r = s.day_range(None, None, d(2026, 9, 8), d(2026, 9, 1))
+    assert (r.from_day, r.to_day, r.start, r.end, r.days) == (d(2026, 8, 10), d(2026, 9, 8), d(2026, 9, 1),
+                                                              d(2026, 9, 8), 8)
+    assert s.day_range(None, d(1, 1, 29), d(2026, 9, 8), None).from_day == d.min
+    assert s.day_range(None, d(1, 1, 30), d(2026, 9, 8), None).from_day == d(1, 1, 1)
+    assert s.day_range(None, d.min, d(2026, 9, 8), None).from_day == d.min
+    assert s.day_range(None, None, d(2026, 9, 8), None).empty  # no sample at or before as_of
+    assert s.day_range(d(2026, 8, 1), d(2026, 8, 31), d(2026, 9, 8), d(2026, 9, 1)).empty
+    r = s.day_range(d.min, d.max, d(2026, 9, 8), d(2026, 9, 1))
+    assert (r.start, r.end, r.days) == (d(2026, 9, 1), d(2026, 9, 8), 8)
+    with pytest.raises(s.RangeError, match="from 2026-09-09 is after to 2026-09-08"):
+        s.day_range(d(2026, 9, 9), None, d(2026, 9, 8), d(2026, 9, 1))  # to defaulted, before the clamp
+
+
+def test_a_bad_daily_range_is_a_400_and_a_range_without_counts_a_note(daily_web):
+    page = daily_web.get("/", as_of=DC_AS_OF, **{"from": "2026-09-05", "to": "2026-09-04"})
+    assert page.status == 400 and "from 2026-09-05 is after to 2026-09-04" in page.text
+    page = daily_web.get("/", as_of=DC_AS_OF, **{"from": "2026-09-09"})  # after the defaulted to
+    assert page.status == 400 and "from 2026-09-09 is after to 2026-09-08" in page.text
+    for bad in ({"from": "2026-13-01"}, {"from": "20260901"}, {"to": "abc"}, {"from": "2026-02-30"},
+                {"to": "2026-W36-1"}, {"from": "0000-01-01"}, {"to": "2026-9-1"}):
+        page = daily_web.get("/", as_of=DC_AS_OF, **bad)
+        assert page.status == 400 and "must be a date (YYYY-MM-DD)" in page.text, bad
+    # an ordered range before the first sample: a note, no table
+    before = ok(daily_web.get("/", as_of=DC_AS_OF, **{"from": "2026-08-01", "to": "2026-08-31"}))
+    assert ("No count data for 2026-08-01 – 2026-08-31: the counts run from 2026-09-01 to 2026-09-08 UTC."
+            in plain(before.text)) and "Net change" not in before.text
+    # the first sample's day, with as_of earlier that day than every sample: nothing at or before as_of
+    early = ok(daily_web.get("/", as_of="2026-09-01T00:10:00+00:00", **{"from": "2026-09-01", "to": "2026-09-01"}))
+    assert "no daily change to show" in early.text and "Net change" not in early.text
+
+
+def test_the_links_and_the_form_carry_each_others_choices(daily_web):
+    rng = {"from": "2026-09-03", "to": "2026-09-06"}
+    page = ok(daily_web.get("/", as_of=DC_AS_OF, window="24h", span="30d", **rng))
+    links = [dict(parse_qsl(u.split("?", 1)[1].split("#")[0])) for u in urls(page)
+             if u.startswith("/?") and u.endswith(("#movers", "#subscribers"))]
+    assert len(links) == 6
+    for q_ in links:
+        assert q_["from"] == "2026-09-03" and q_["to"] == "2026-09-06" and q_["as_of"] == DC_AS_OF, q_
+    form = re.search(r'<form class="range" method="get" action="/#daily">(.*?)</form>', page.text, re.S).group(1)
+    hidden = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form))
+    assert hidden == {"window": "24h", "span": "30d", "as_of": DC_AS_OF}
+    # nothing given: no hidden input, and the links carry no range
+    live = ok(daily_web.get("/"))
+    form = re.search(r'<form class="range" method="get" action="/#daily">(.*?)</form>', live.text, re.S).group(1)
+    assert 'type="hidden"' not in form
+    assert not any("from=" in u or "to=" in u for u in urls(live) if u.startswith("/?"))
