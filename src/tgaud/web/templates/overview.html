@@ -56,7 +56,7 @@
 </section>
 
 {% set w = ladder.window %}
-{% macro mover(m, side) %}<tr class="{{ side }}"><td class="num chg">{{ m.change_text }}</td><td class="num pct">{{ m.pct_text }}</td><td class="bar"><svg viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true"><rect width="{{ m.bar|coord }}" height="10"/></svg></td><td class="who"><a href="/reports/growth?{{ qs(chat=m.chat.chat_id) }}" title="{{ m.chat.name }}">{{ m.chat.title }}</a>{% if m.chat.username %} <span class="muted">@{{ m.chat.username }}</span>{% endif %}</td></tr>{% endmacro %}
+{% macro mover(m, side) %}<tr class="{{ side }}"><td class="num chg">{{ m.change_text }}</td><td class="num pct">{{ m.pct_text }}</td><td class="bar"><svg viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true"><rect width="{{ m.bar_width }}" height="10"/></svg></td><td class="who"><a href="/reports/growth?{{ qs(chat=m.chat.chat_id) }}" title="{{ m.chat.name }}">{{ m.chat.title }}</a>{% if m.chat.username %} <span class="muted">@{{ m.chat.username }}</span>{% endif %}</td></tr>{% endmacro %}
 <section class="block" id="movers" aria-labelledby="movers-h">
   <div class="block-head">
     <h2 id="movers-h">Movers</h2>
